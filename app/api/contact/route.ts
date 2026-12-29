@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Resend } from "resend";
+import { verifyEnquiry } from "@/lib/contact-turnstile";
 import { CONTACT_BODY_BYTES, validateContact, type ContactFields } from "@/lib/contact-validation";
 
 const canonicalOrigins = new Set([
@@ -90,18 +91,32 @@ export async function POST(request: NextRequest) {
     const status = error instanceof BodyError ? error.status : 400;
     return respond(status, status === 413 ? "body_limit" : "body_format", status === 413 ? "Your enquiry is too long. Please shorten it or contact us directly." : "Please check your enquiry and try again.");
   }
+  let token: unknown;
+  if (input && typeof input === "object" && !Array.isArray(input) && "verificationToken" in input) {
+    const { verificationToken, ...fields } = input;
+    token = verificationToken;
+    input = fields;
+  }
   const result = validateContact(input);
   if (!result.success) return respond(400, "validation", result.error, result.fields);
   if (!process.env.RESEND_API_KEY) return respond(503, "sender_unavailable", deliveryError);
+  const { NEXT_PUBLIC_TURNSTILE_SITE_KEY: siteKey, TURNSTILE_SECRET_KEY: secret } = process.env;
+  if (Boolean(siteKey) !== Boolean(secret)) return respond(503, "verification_config", deliveryError);
+  if (secret) {
+    const verification = await verifyEnquiry(token, secret, request.headers.get("origin")!);
+    if (verification === "unavailable") return respond(503, "verification_unavailable", deliveryError);
+    if (verification === "rejected") return respond(422, "verification_rejected", "Please complete the security check again or contact us directly.");
+  }
   // A shared production limiter remains a provider prerequisite. Origin checks
   // supplement validation; they are not authentication or complete spam protection.
   try {
     const resend = new Resend(process.env.RESEND_API_KEY);
+    const options = { signal: AbortSignal.timeout(8000), idempotencyKey: requestId };
     const { data, error } = await resend.emails.send({
       from: "MPG Website <noreply@updates.macfarlanepropertygroup.co.za>",
       to: ["dean@macfarlanepropertygroup.co.za"], replyTo: result.value.email,
       ...composeEmail(result.value),
-    });
+    }, options);
     if (error || !data?.id) return respond(503, "sender_failure", deliveryError);
     return respond(200, "delivery_accepted");
   } catch { return respond(503, "sender_failure", deliveryError); }

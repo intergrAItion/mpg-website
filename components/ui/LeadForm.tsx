@@ -1,7 +1,13 @@
 "use client";
 
-import { useState, useRef, useId, useEffect, type FormEvent } from "react";
+import { useState, useRef, useId, useEffect, useCallback, useSyncExternalStore, type FormEvent } from "react";
 import Link from "next/link";
+import EnquiryVerification from "./EnquiryVerification";
+
+const siteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+const subscribeToHydration = () => () => {};
+const clientReady = () => true;
+const serverReady = () => false;
 import { CONTACT_LIMITS, CONTACT_BODY_BYTES, MAX_PROPERTY_COUNT, challengeOptions, validateContact, type ContactFields, type ContactErrors } from "@/lib/contact-validation";
 
 const initialFields: ContactFields = { name: "", email: "", phone: "", properties: "", location: "", mapsLink: "", challenges: [], message: "" };
@@ -17,7 +23,20 @@ const inputs = [
 
 export default function LeadForm() {
   const id = useId();
-  const [formData, setFormData] = useState<ContactFields>(initialFields);
+
+  const ready = useSyncExternalStore(subscribeToHydration, clientReady, serverReady);
+  const [verificationStarted, setVerificationStarted] = useState(false);
+  const [verificationToken, setVerificationToken] = useState("");
+  const [verificationFailed, setVerificationFailed] = useState(false);
+  const [widgetVersion, setWidgetVersion] = useState(0);
+  const onToken = useCallback((token: string) => {
+    setVerificationToken(token);
+    setVerificationFailed(false);
+  }, []);
+  const onVerificationError = useCallback(() => {
+    setVerificationToken("");
+    setVerificationFailed(true);
+  }, []);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState("");
@@ -40,26 +59,47 @@ export default function LeadForm() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (inFlight.current) return;
+    if (!ready || inFlight.current) return;
     setError("");
     setFieldErrors({});
-    const validation = validateContact(formData);
+    const fields = new FormData(event.currentTarget);
+    const validation = validateContact({
+      ...Object.fromEntries(fields),
+      challenges: fields.getAll("challenges"),
+    });
     if (!validation.success) { showError(validation.error, validation.fields); return; }
-    const payload = JSON.stringify(validation.value);
+    if (siteKey && !verificationToken) {
+      setVerificationStarted(true);
+      showError("Complete the security check, then send your enquiry again. You can also reach us by email or WhatsApp.");
+      return;
+    }
+    const payload = JSON.stringify({ ...validation.value, ...(siteKey ? { verificationToken } : {}) });
     if (new TextEncoder().encode(payload).byteLength > CONTACT_BODY_BYTES) {
       showError("Your enquiry is too long. Please shorten it or contact us directly."); return;
     }
     inFlight.current = true;
     setIsSubmitting(true);
+    let accepted = false;
     try {
       const response = await fetch("/api/contact", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: payload,
+        method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal: AbortSignal.timeout(18000),
       });
       const result = await response.json();
-      if (response.ok && result.success === true) setSubmitted(true);
+      if (response.ok && result.success === true) {
+        accepted = true;
+        setSubmitted(true);
+      }
       else showError(typeof result.error === "string" ? result.error : retryMessage, result.fields ?? {});
-    } catch { showError(retryMessage); }
-    finally { inFlight.current = false; setIsSubmitting(false); }
+    } catch {
+      showError("We couldn’t confirm that your enquiry was received. Please contact us directly so we can check.");
+    } finally {
+      inFlight.current = false;
+      setIsSubmitting(false);
+      if (siteKey && !accepted) {
+        setVerificationToken("");
+        setWidgetVersion(previous => previous + 1);
+      }
+    }
   }
 
   return (
@@ -77,7 +117,7 @@ export default function LeadForm() {
         ) : <p className="text-sm text-mpg-text-muted mb-2">{isSubmitting ? "Sending your enquiry…" : ""}</p>}
       </div>
       {!submitted && (
-        <form ref={formRef} onSubmit={handleSubmit} aria-busy={isSubmitting} className="space-y-5">
+        <form ref={formRef} method="post" action="/api/contact" onSubmit={handleSubmit} onFocus={() => { if (siteKey) setVerificationStarted(true); }} aria-busy={isSubmitting} className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
             {inputs.map(input => (
               <div key={input.key} className={input.key === "location" || input.key === "mapsLink" ? "sm:col-span-2 min-w-0" : "min-w-0"}>
@@ -89,7 +129,7 @@ export default function LeadForm() {
                   autoComplete={input.autoComplete} inputMode={input.key === "properties" ? "numeric" : input.key === "phone" ? "tel" : input.key === "email" ? "email" : undefined}
                   maxLength={input.key === "properties" ? String(MAX_PROPERTY_COUNT).length : CONTACT_LIMITS[input.key]}
                   pattern={input.key === "properties" ? "[0-9]+" : undefined}
-                  value={formData[input.key]} onChange={event => setFormData(previous => ({ ...previous, [input.key]: event.target.value }))}
+                  defaultValue={initialFields[input.key]}
                   aria-invalid={Boolean(fieldErrors[input.key])} aria-describedby={fieldErrors[input.key] ? `${id}-${input.key}-error` : undefined}
                   className="lead-control" placeholder={input.placeholder}
                 />
@@ -102,8 +142,7 @@ export default function LeadForm() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {challengeOptions.map((option, index) => (
                 <div key={option} className="flex items-start gap-2.5">
-                  <input id={`${id}-challenge-${index}`} name="challenges" value={option} type="checkbox" checked={formData.challenges.includes(option)}
-                    onChange={() => setFormData(previous => ({ ...previous, challenges: previous.challenges.includes(option) ? previous.challenges.filter(item => item !== option) : [...previous.challenges, option] }))}
+                  <input id={`${id}-challenge-${index}`} name="challenges" value={option} type="checkbox"
                     className="mt-1 shrink-0 accent-mpg-green" />
                   <label htmlFor={`${id}-challenge-${index}`} className="text-sm text-mpg-text-muted cursor-pointer">{option}</label>
                 </div>
@@ -113,16 +152,24 @@ export default function LeadForm() {
           </fieldset>
           <div>
             <label htmlFor={`${id}-message`} className="block text-sm font-medium mb-1.5">Message</label>
-            <textarea id={`${id}-message`} name="message" rows={4} maxLength={CONTACT_LIMITS.message} value={formData.message}
-              onChange={event => setFormData(previous => ({ ...previous, message: event.target.value }))}
+            <textarea id={`${id}-message`} name="message" rows={4} maxLength={CONTACT_LIMITS.message} defaultValue={initialFields.message}
               aria-invalid={Boolean(fieldErrors.message)} aria-describedby={fieldErrors.message ? `${id}-message-error` : undefined}
               className="lead-control resize-y" placeholder="Tell us more about your situation…" />
             {fieldErrors.message && <p id={`${id}-message-error`} className="mt-1 text-sm text-red-800">{fieldErrors.message}</p>}
           </div>
-          <button type="submit" disabled={isSubmitting} className="btn-gold w-full py-4 rounded-md font-medium text-sm bg-mpg-gold text-mpg-green hover:bg-mpg-gold-light disabled:cursor-wait disabled:bg-[#b8973d]">
+          {siteKey && verificationStarted && (
+            <EnquiryVerification key={widgetVersion} siteKey={siteKey} onToken={onToken} onError={onVerificationError} />
+          )}
+          {siteKey && verificationFailed && (
+            <p role="status" className="text-sm text-mpg-text-muted">
+              The security check is unavailable. Please use an alternative contact option below.
+            </p>
+          )}
+          <noscript><p>Please enable JavaScript or use an alternative contact option below.</p></noscript>
+          <button type="submit" disabled={!ready || isSubmitting} className="btn-gold w-full py-4 rounded-md font-medium text-sm bg-mpg-gold text-mpg-green hover:bg-mpg-gold-light disabled:cursor-wait disabled:bg-[#b8973d]">
             {isSubmitting ? "Sending…" : "Send Enquiry"}
           </button>
-          <p className="text-sm text-center text-mpg-text-muted">Prefer to chat? <a href="https://wa.me/27711720480" target="_blank" rel="noopener noreferrer" className="contact-link">WhatsApp us</a>{" or call "}<a href="tel:+27711720480" className="contact-link">071 172 0480</a></p>
+          <p className="text-sm text-center text-mpg-text-muted">Prefer to chat? <a href="https://wa.me/27711720480" target="_blank" rel="noopener noreferrer" className="contact-link">WhatsApp us</a>{" or call "}<a href="tel:+27711720480" className="contact-link">071 172 0480</a>{" or "}<a href="mailto:dean@macfarlanepropertygroup.co.za" className="contact-link">email us</a></p>
           <p className="text-sm text-center text-mpg-text-muted">We use these details to respond to your enquiry. <Link href="/legal#privacy" className="contact-link">Read our privacy policy</Link>.</p>
         </form>
       )}

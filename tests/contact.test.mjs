@@ -16,7 +16,7 @@ function compile(file, resolve, bindings = {}) {
 const validation = compile('lib/contact-validation.ts', loadPackage);
 const origin = 'https://www.macfarlanepropertygroup.co.za';
 const valid = { name: 'Zoë Ndlovu & O’Connor', email: 'synthetic+enquiry@example.test', phone: '+44 (20) 7946-0958', properties: '3', location: 'Synthetic location', mapsLink: 'https://www.google.com/maps/place/Test?x=1&y=2', challenges: ['Maintenance delays'], message: 'Synthetic message only' };
-function harness({ provider = 'success', key = true, mode = 'production', actualSdk = false } = {}) {
+function harness({ provider = 'success', key = true, mode = 'production', actualSdk = false, turnstile = {} } = {}) {
   const calls = [], logs = [];
   class Resend {
     emails = { send: async payload => {
@@ -27,9 +27,19 @@ function harness({ provider = 'success', key = true, mode = 'production', actual
       return { data: { id: 'synthetic-provider-id' }, error: null };
     } };
   }
-  const resolve = name => name === 'resend' && !actualSdk ? { Resend } : name === '@/lib/contact-validation' ? validation : loadPackage(name);
+  const verification = compile('lib/contact-turnstile.ts', loadPackage, {
+    fetch: async (url, options) => {
+      assert.equal(url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+      assert.equal(options.body.get('secret'), 'test-server-secret');
+      assert.equal(options.body.get('response'), 'test-token');
+      assert.ok(options.signal instanceof AbortSignal);
+      if (turnstile.offline) throw new Error('mock unavailable');
+      return Response.json(turnstile.result);
+    },
+  });
+  const resolve = name => name === '@/lib/contact-turnstile' ? verification : name === 'resend' && !actualSdk ? { Resend } : name === '@/lib/contact-validation' ? validation : loadPackage(name);
   const route = compile('app/api/contact/route.ts', resolve, {
-    process: { env: { NODE_ENV: mode, ...(key ? { RESEND_API_KEY: 'synthetic-test-only' } : {}) } },
+    process: { env: { NODE_ENV: mode, ...turnstile.env, ...(key ? { RESEND_API_KEY: 'synthetic-test-only' } : {}) } },
     console: { info: value => logs.push(value), log: value => logs.push(value), error: value => logs.push(value), warn: value => logs.push(value) },
   });
   return { calls, logs, post: route.POST };
@@ -143,5 +153,28 @@ test('provider failure, throw, empty response and missing key are safe; logs con
       assert.ok(!log.includes('synthetic-test-only')); assert.ok(!log.includes('synthetic-provider-id'));
     }
     assert.ok(!JSON.stringify(result).includes(valid.email)); assert.ok(!JSON.stringify(result).includes('Private provider reason')); assert.ok(!JSON.stringify(result).includes('RESEND_API_KEY'));
+  }
+});
+
+test('enabled contact verification rejects missing, failed and mismatched proofs before email', async () => {
+  const env = { NEXT_PUBLIC_TURNSTILE_SITE_KEY: 'test-site-key', TURNSTILE_SECRET_KEY: 'test-server-secret' };
+  const token = { ...valid, verificationToken: 'test-token' };
+  const clean = { success: true, hostname: new URL(origin).hostname, action: 'contact' };
+  for (const [turnstile, body, status] of [
+    [{ env, result: clean }, token, 200],
+    [{ env }, valid, 422],
+    [{ env, result: { ...clean, hostname: 'elsewhere.test' } }, token, 422],
+    [{ env, result: { ...clean, action: 'different' } }, token, 422],
+    [{ env, result: { success: false, 'error-codes': ['timeout-or-duplicate'] } }, token, 422],
+    [{ env, result: { success: false, 'error-codes': ['invalid-input-secret'] } }, token, 503],
+    [{ env, offline: true }, token, 503],
+    [{ env: { NEXT_PUBLIC_TURNSTILE_SITE_KEY: 'test-site-key' } }, token, 503],
+    [{ env: { TURNSTILE_SECRET_KEY: 'test-server-secret' } }, token, 503],
+  ]) {
+    const h = harness({ turnstile });
+    const response = await h.post(request(body));
+    assert.equal(response.status, status);
+    assert.equal(h.calls.length, status === 200 ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(h.logs), /test-token|test-server-secret/);
   }
 });
