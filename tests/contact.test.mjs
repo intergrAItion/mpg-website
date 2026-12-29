@@ -16,7 +16,7 @@ function compile(file, resolve, bindings = {}) {
 const validation = compile('lib/contact-validation.ts', loadPackage);
 const origin = 'https://www.macfarlanepropertygroup.co.za';
 const valid = { name: 'Zoë Ndlovu & O’Connor', email: 'synthetic+enquiry@example.test', phone: '+44 (20) 7946-0958', properties: '3', location: 'Synthetic location', mapsLink: 'https://www.google.com/maps/place/Test?x=1&y=2', challenges: ['Maintenance delays'], message: 'Synthetic message only' };
-function harness({ provider = 'success', key = true, mode = 'production', actualSdk = false, turnstile = {} } = {}) {
+function harness({ provider = 'success', key = true, mode = 'production', actualSdk = false, turnstile = {}, hosting = {} } = {}) {
   const calls = [], logs = [];
   class Resend {
     emails = { send: async payload => {
@@ -39,7 +39,7 @@ function harness({ provider = 'success', key = true, mode = 'production', actual
   });
   const resolve = name => name === '@/lib/contact-turnstile' ? verification : name === 'resend' && !actualSdk ? { Resend } : name === '@/lib/contact-validation' ? validation : loadPackage(name);
   const route = compile('app/api/contact/route.ts', resolve, {
-    process: { env: { NODE_ENV: mode, ...turnstile.env, ...(key ? { RESEND_API_KEY: 'synthetic-test-only' } : {}) } },
+    process: { env: { NODE_ENV: mode, ...hosting, ...turnstile.env, ...(key ? { RESEND_API_KEY: 'synthetic-test-only' } : {}) } },
     console: { info: value => logs.push(value), log: value => logs.push(value), error: value => logs.push(value), warn: value => logs.push(value) },
   });
   return { calls, logs, post: route.POST };
@@ -176,5 +176,23 @@ test('enabled contact verification rejects missing, failed and mismatched proofs
     assert.equal(response.status, status);
     assert.equal(h.calls.length, status === 200 ? 1 : 0);
     assert.doesNotMatch(JSON.stringify(h.logs), /test-token|test-server-secret/);
+  }
+});
+
+test('only the configured Vercel preview origin can submit on a preview deployment', async () => {
+  const preview = 'https://mpg-verified-preview.vercel.app';
+  for (const [environment, configured, submitted, status] of [
+    ['preview', preview, preview, 200],
+    ['production', preview, preview, 403],
+    ['preview', preview, 'https://unrelated.vercel.app', 403],
+    ['preview', 'https://vercel.app', 'https://vercel.app', 403],
+    ['preview', preview + '/contact', preview + '/contact', 403],
+    ['preview', 'http://mpg-verified-preview.vercel.app', 'http://mpg-verified-preview.vercel.app', 403],
+    ['preview', preview + ':1234', preview + ':1234', 403],
+  ]) {
+    const h = harness({ hosting: { VERCEL_ENV: environment, CONTACT_PREVIEW_ORIGIN: configured } });
+    const response = await h.post(request(valid, { headers: { Origin: submitted } }));
+    assert.equal(response.status, status);
+    assert.equal(h.calls.length, status === 200 ? 1 : 0);
   }
 });

@@ -15,6 +15,12 @@ function allowedOrigin(request: Request): boolean {
   const origin = request.headers.get("origin");
   if (!origin) return false; // Only the website's browser form is supported.
   if (canonicalOrigins.has(origin)) return true;
+  if (process.env.VERCEL_ENV === "preview" && origin === process.env.CONTACT_PREVIEW_ORIGIN) {
+    try {
+      const preview = new URL(origin);
+      if (preview.origin === origin && /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.vercel\.app$/.test(origin)) return true;
+    } catch { /* Invalid preview configuration stays blocked. */ }
+  }
   if (process.env.NODE_ENV !== "development") return false;
   return ["http://localhost:3000", "http://127.0.0.1:3000"].includes(origin);
 }
