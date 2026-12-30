@@ -48,7 +48,7 @@ export default function LegalPage() {
             Privacy Policy
           </h2>
           <p className="text-sm mb-8" style={{ color: "#5B6470" }}>
-            Last updated: 5 October 2026
+            Last updated: 29 December 2026
           </p>
 
           <div className="space-y-6 text-base leading-relaxed" style={{ color: "#5B6470" }}>
@@ -203,6 +203,21 @@ export default function LegalPage() {
                 from unauthorised access, loss, or misuse. The public website uses HTTPS encryption. Enquiry details are sent
                 to MPG by email; please use the published contact details to discuss
                 a suitable way to share private documents.
+              </p>
+              <h4 className="mt-4 font-semibold">Enquiry form security</h4>
+              <p className="mt-2">
+                We use Cloudflare Turnstile to protect our enquiry forms from spam and automated abuse.
+                When you interact with a form, Cloudflare processes technical information from your
+                browser and device to help check whether the submission is genuine. See{" "}
+                <a
+                  href="https://www.cloudflare.com/turnstile-privacy-policy/"
+                  className="underline"
+                  style={{ color: "#876628" }}
+                >
+                  Cloudflare’s Turnstile Privacy Addendum
+                </a>{" "}
+                for details. If you can’t complete the check, you can still contact us directly
+                by email, phone or WhatsApp.
               </p>
             </div>
 
